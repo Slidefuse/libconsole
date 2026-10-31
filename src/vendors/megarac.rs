@@ -28,6 +28,7 @@ mod cmd {
     pub const PAINT_BLANK_SCREEN: u16 = 9;
     pub const USB_MOUSE_MODE: u16 = 10;
     pub const GET_FULL_SCREEN: u16 = 11;
+    pub const GET_KBD_LED_STATUS: u16 = 20;
     pub const VALIDATE_VIDEO_SESSION: u16 = 18;
     pub const VALIDATED_VIDEO_SESSION: u16 = 19;
     pub const GET_WEB_TOKEN: u16 = 21;
@@ -51,6 +52,8 @@ const HDR: usize = 8;
 const FRAME_HDR: usize = 86;
 const IUSB_HDR: usize = 32;
 const MOUSE_ABSOLUTE: u8 = 2;
+/// `CMD_KVM_SHARING` status (low byte): we are a slave waiting on the master.
+const KVM_PRIV_WAIT_SLAVE: u16 = 2;
 
 #[derive(Debug, Deserialize)]
 struct SessionResp {
@@ -168,9 +171,37 @@ pub struct MegaRac {
     csrf: String,
     username: String,
     viewer: ViewerCfg,
+    oem: Option<Oem>,
     conn: BufConn,
     pending: VecDeque<Packet>,
     mouse_mode: u8,
+}
+
+/// Who built this MegaRAC, from the BMC's FRU (e.g. "ASRockRack" / "GENOAD12M3/T").
+#[derive(Debug, Clone)]
+struct Oem {
+    manufacturer: String,
+    board: String,
+}
+
+impl Oem {
+    fn vendor(&self) -> Vendor {
+        if self.manufacturer.to_ascii_lowercase().contains("asrock") {
+            Vendor::AsRockRack
+        } else {
+            Vendor::MegaRac
+        }
+    }
+}
+
+fn parse_fru(v: &serde_json::Value) -> Option<Oem> {
+    let dev = v.as_array()?.first()?;
+    let field = |area: &str, key: &str| {
+        dev.get(area)?.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+    };
+    let manufacturer = field("board", "manufacturer").or_else(|| field("product", "manufacturer"))?;
+    let board = field("board", "product_name").or_else(|| field("product", "product_name")).unwrap_or_default();
+    Some(Oem { manufacturer, board })
 }
 
 impl MegaRac {
@@ -210,6 +241,15 @@ impl MegaRac {
         };
         let reconnect = features.contains("KVM_SESSION_RECONNECT");
 
+        // Best effort: only used to name the OEM.
+        let oem = match get("/api/fru").await {
+            Ok(r) => r.json::<serde_json::Value>().await.ok().as_ref().and_then(parse_fru),
+            Err(_) => None,
+        };
+        if let Some(o) = &oem {
+            tracing::info!(manufacturer = %o.manufacturer, board = %o.board, "MegaRAC OEM");
+        }
+
         let resp = get("/api/settings/media/h5viewercfg").await?;
         if !resp.status().is_success() {
             return Err(Error::SessionRejected(format!("h5viewercfg returned {}", resp.status())));
@@ -244,6 +284,7 @@ impl MegaRac {
             csrf,
             username: String::new(),
             viewer,
+            oem,
             conn: BufConn::new(conn),
             pending: VecDeque::new(),
             mouse_mode: MOUSE_ABSOLUTE,
@@ -295,8 +336,23 @@ impl MegaRac {
         out.extend(header(cmd::RESUME_REDIRECTION, 0, 0));
         self.conn.send(&out).await?;
 
+        let mut waiting_for_master = false;
         loop {
-            let p = self.next_packet(Duration::from_secs(20)).await?;
+            let p = match self.next_packet(Duration::from_secs(20)).await {
+                Err(Error::Timeout(_)) if waiting_for_master => {
+                    return Err(Error::SessionRejected(
+                        "another KVM session holds this console and did not grant access; \
+                         share one libconsole session between viewers instead of opening a second"
+                            .into(),
+                    ))
+                }
+                other => other?,
+            };
+            if p.kind == cmd::KVM_SHARING && p.status & 0xff == KVM_PRIV_WAIT_SLAVE {
+                tracing::info!("another KVM session is active; waiting for it to grant access");
+                waiting_for_master = true;
+                continue;
+            }
             if p.kind != cmd::VALIDATED_VIDEO_SESSION {
                 self.pending.push_back(p);
                 continue;
@@ -336,7 +392,7 @@ struct Runner {
 #[async_trait::async_trait]
 impl KvmBackend for MegaRac {
     fn vendor(&self) -> Vendor {
-        Vendor::MegaRac
+        self.oem.as_ref().map_or(Vendor::MegaRac, Oem::vendor)
     }
 
     fn initial_size(&self) -> (u16, u16) {
@@ -344,7 +400,11 @@ impl KvmBackend for MegaRac {
     }
 
     fn desktop_name(&self) -> String {
-        format!("MegaRAC {}", self.viewer.server_ip)
+        match &self.oem {
+            Some(o) if !o.board.is_empty() => format!("{} {} ({})", o.manufacturer, o.board, self.viewer.server_ip),
+            Some(o) => format!("{} ({})", o.manufacturer, self.viewer.server_ip),
+            None => format!("MegaRAC {}", self.viewer.server_ip),
+        }
     }
 
     async fn run(mut self: Box<Self>, mut ctx: SessionContext) -> Result<()> {
@@ -437,6 +497,11 @@ impl MegaRac {
             cmd::MAX_SESSION_CLOSE => return Err(Error::Closed(Some("maximum KVM sessions reached".into()))),
             cmd::KVM_SHARING => tracing::info!(status = p.status, "KVM sharing request from another session (ignored)"),
             cmd::POWER_STATUS => tracing::debug!(status = p.status, "host power status"),
+            cmd::GET_KBD_LED_STATUS => {
+                if let Some(&leds) = p.body.first() {
+                    tracing::debug!(num = leds & 1 != 0, caps = leds & 2 != 0, scroll = leds & 4 != 0, "host keyboard LEDs");
+                }
+            }
             _ => tracing::trace!(kind = p.kind, len = p.body.len(), status = p.status, "unhandled IVTP packet"),
         }
         Ok(())
@@ -591,6 +656,17 @@ mod tests {
         assert_eq!(sum, 0);
         assert_eq!(&p[HDR..HDR + 8], b"IUSB    ");
         assert_eq!(u32::from_le_bytes(p[HDR + 12..HDR + 16].try_into().unwrap()), 9);
+    }
+
+    #[test]
+    fn fru_identifies_oem() {
+        let asrock = serde_json::json!([{ "board": { "manufacturer": "ASRockRack", "product_name": "GENOAD12M3/T" },
+                                          "product": { "manufacturer": "ASRockRack", "product_name": "2U2G-GENOA/T" } }]);
+        let o = parse_fru(&asrock).unwrap();
+        assert_eq!((o.vendor(), o.board.as_str()), (Vendor::AsRockRack, "GENOAD12M3/T"));
+        let gigabyte = serde_json::json!([{ "board": { "manufacturer": "Giga Computing", "product_name": "MZ33-DC1-000" } }]);
+        assert_eq!(parse_fru(&gigabyte).unwrap().vendor(), Vendor::MegaRac);
+        assert!(parse_fru(&serde_json::json!([{ "board": { "manufacturer": "" } }])).is_none());
     }
 
     #[test]

@@ -20,7 +20,8 @@ BMC session.
 
 | Vendor | Login & token | Transport | Video | Keyboard | Mouse | Tested against |
 |---|---|---|---|---|---|---|
-| AMI MegaRAC SP-X (H5Viewer) | ✅ | IVTP over `wss://host/kvm` | ✅ AST (4:2:0, 4:4:4, VQ, pass 2) | ✅ USB HID reports | ✅ abs and rel | two BMCs, end to end incl. noVNC |
+| AMI MegaRAC SP-X (H5Viewer) | ✅ | IVTP over `wss://host/kvm` | ✅ AST (4:2:0, 4:4:4, VQ, pass 2) | ✅ USB HID reports | ✅ abs and rel | Gigabyte MZ33-DC1, end to end incl. noVNC |
+| ASRock Rack (MegaRAC OEM) | ✅ | same as MegaRAC | ✅ (1920×1200 verified) | ✅ | ✅ | GENOAD12M3/T, end to end incl. noVNC |
 | Supermicro X10/X11 (HTML5 iKVM) | ✅ | ATEN RFB over `wss://host/` | ✅ shared AST decoder | ✅ | ✅ | end to end incl. noVNC |
 | Supermicro X9 / Java iKVM | ✅ (JNLP) | raw TCP 5900, or TLS with client cert | as above | as above | as above | not yet |
 
@@ -46,7 +47,13 @@ bmc-console --host … --user … --password … type $'root\n' --out after.png
 bmc-console --host … --user … --password … power cycle
 ```
 
-`--vendor supermicro|megarac` skips auto-detection. `--smc-transport ws|tcp`
+`--vendor supermicro|megarac|asrockrack` skips auto-detection. OEM builds of
+MegaRAC (ASRock Rack, Gigabyte) look identical before login, so they detect as
+`megarac`. The backend then reads `/api/fru` and reports the real OEM, and uses
+the board name in the VNC desktop name. MegaRAC allows only one active KVM
+session per BMC; a second one waits for the first to grant access and then
+fails with a clear error. To share a console, connect all your viewers to one
+`bmc-console` instance. `--smc-transport ws|tcp`
 forces a Supermicro transport. `--vnc-password` turns on classic VNC auth for
 viewers, and `--view-only` drops viewer input. Credentials can also come from
 `BMC_HOST`, `BMC_USER`, and `BMC_PASSWORD`. Without `--vnc-password` there is
@@ -69,7 +76,8 @@ Dropping the `Console` logs out of the BMC.
 ## Layout
 
 - `vendors/megarac.rs`: REST login, h5viewercfg token, IVTP framing, video
-  fragment reassembly, and IUSB-wrapped HID keyboard and mouse reports.
+  fragment reassembly, and IUSB-wrapped HID keyboard and mouse reports. It
+  serves every MegaRAC OEM build and identifies the OEM from FRU data.
 - `vendors/supermicro.rs`: CGI login, HTML5 and JNLP credential extraction,
   ATEN RFB handshake (security type 16, extended ServerInit), and 18-byte
   key and pointer events.

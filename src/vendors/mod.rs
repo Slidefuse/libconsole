@@ -21,8 +21,11 @@ pub mod supermicro;
 pub enum Vendor {
     /// Supermicro X9–X11 (ATEN iKVM: Java viewer or HTML5 noVNC fork).
     Supermicro,
-    /// AMI MegaRAC SP-X (H5Viewer / IVTP over WebSocket).
+    /// AMI MegaRAC SP-X (H5Viewer / IVTP over WebSocket), including OEM
+    /// builds such as Gigabyte's.
     MegaRac,
+    /// ASRock Rack: an OEM build of MegaRAC SP-X, served by the same backend.
+    AsRockRack,
 }
 
 impl fmt::Display for Vendor {
@@ -30,6 +33,7 @@ impl fmt::Display for Vendor {
         f.write_str(match self {
             Vendor::Supermicro => "supermicro",
             Vendor::MegaRac => "megarac",
+            Vendor::AsRockRack => "asrockrack",
         })
     }
 }
@@ -39,7 +43,8 @@ impl FromStr for Vendor {
     fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "supermicro" | "smc" | "aten" => Ok(Vendor::Supermicro),
-            "megarac" | "ami" | "spx" => Ok(Vendor::MegaRac),
+            "megarac" | "ami" | "spx" | "gigabyte" => Ok(Vendor::MegaRac),
+            "asrock" | "asrockrack" | "asrr" => Ok(Vendor::AsRockRack),
             other => Err(Error::Unsupported(format!("unknown vendor '{other}'"))),
         }
     }
@@ -55,6 +60,8 @@ pub struct SessionContext {
 
 #[async_trait::async_trait]
 pub trait KvmBackend: Send {
+    /// The vendor as determined after login, which may be more specific than
+    /// what [`detect`] could tell from the login page.
     fn vendor(&self) -> Vendor;
 
     /// Geometry and name learned during the handshake, if any.
@@ -71,11 +78,14 @@ pub trait KvmBackend: Send {
 pub async fn connect(vendor: Vendor, cfg: &BmcConfig) -> Result<Box<dyn KvmBackend>> {
     match vendor {
         Vendor::Supermicro => Ok(Box::new(supermicro::Supermicro::connect(cfg).await?)),
-        Vendor::MegaRac => Ok(Box::new(megarac::MegaRac::connect(cfg).await?)),
+        Vendor::MegaRac | Vendor::AsRockRack => Ok(Box::new(megarac::MegaRac::connect(cfg).await?)),
     }
 }
 
-/// Fingerprint the BMC's web interface.
+/// Fingerprint the BMC's web interface. MegaRAC OEM builds (ASRock Rack,
+/// Gigabyte, ...) look identical before login, so they detect as
+/// [`Vendor::MegaRac`]; the backend refines that from FRU data once logged in
+/// (see [`KvmBackend::vendor`]).
 pub async fn detect(cfg: &BmcConfig) -> Result<Vendor> {
     let http = crate::http::client()?;
     let base = cfg.base_url();

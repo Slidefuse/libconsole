@@ -116,6 +116,7 @@ impl Console {
         };
         tracing::info!(host = %cfg.host, %vendor, "connecting");
         let backend = vendors::connect(vendor, &cfg).await?;
+        let vendor = backend.vendor();
         let (w, h) = backend.initial_size();
         let display = Display::new(w, h, backend.desktop_name());
         let (input_tx, input_rx) = mpsc::channel(1024);
