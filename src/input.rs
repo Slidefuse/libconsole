@@ -80,7 +80,7 @@ impl HidKeyboard {
     }
 
     pub fn release_all(&mut self) -> bool {
-        let changed = self.modifiers != 0 || !self.keys.is_empty();
+        let changed = !self.is_idle();
         self.modifiers = 0;
         self.keys.clear();
         changed

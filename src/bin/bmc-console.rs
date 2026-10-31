@@ -8,7 +8,7 @@
 
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -176,7 +176,7 @@ async fn serve(console: &Console, args: ServeArgs) -> anyhow::Result<()> {
     if let Some(addr) = args.ws {
         let l = TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
         tracing::info!("noVNC websocket listening on ws://{addr}");
-        tasks.spawn(vnc::serve_websocket(l, handle.clone()));
+        tasks.spawn(vnc::serve_websocket(l, handle));
     }
     if tasks.is_empty() {
         bail!("nothing to serve: pass --vnc and/or --ws");
@@ -226,7 +226,7 @@ async fn type_text(console: &Console, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_png(console: &Console, out: &PathBuf) -> anyhow::Result<()> {
+fn write_png(console: &Console, out: &Path) -> anyhow::Result<()> {
     let (w, h, rgb) = console.display().with_frame(|f| {
         let mut rgb = Vec::with_capacity(f.pixels.len() * 3);
         for &p in &f.pixels {

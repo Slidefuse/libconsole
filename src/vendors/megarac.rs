@@ -16,6 +16,7 @@ use serde::Deserialize;
 use super::{KvmBackend, SessionContext, Vendor};
 use crate::codec::ast::{AstDecoder, Flavor, FrameParams};
 use crate::error::{Error, Result};
+use crate::framebuffer::Rect;
 use crate::input::{buttons, Command, HidKeyboard, InputEvent, PowerAction};
 use crate::transport::{BufConn, Conn, WsRequest};
 use crate::BmcConfig;
@@ -63,15 +64,14 @@ const KVM_REQ_DENIED: u16 = 1;
 const KVM_REQ_PARTIAL: u16 = 2;
 const KVM_REQ_BLOCKED_DENIED: u16 = 8;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SessionResp {
     #[serde(rename = "CSRFToken")]
     csrf: Option<String>,
-    #[serde(default)]
     privilege: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ViewerCfg {
     token: String,
     session: String,
@@ -113,6 +113,10 @@ fn cstr(s: &str, width: usize) -> Vec<u8> {
     let mut v = s.as_bytes()[..s.len().min(width)].to_vec();
     v.resize(width, 0);
     v
+}
+
+fn from_cstr(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).trim_end_matches('\0').to_string()
 }
 
 fn try_packet(conn: &mut BufConn) -> Option<Packet> {
@@ -177,7 +181,6 @@ pub struct MegaRac {
     http: reqwest::Client,
     base: String,
     csrf: String,
-    username: String,
     viewer: ViewerCfg,
     oem: Option<Oem>,
     conn: BufConn,
@@ -186,7 +189,7 @@ pub struct MegaRac {
 }
 
 /// Who built this MegaRAC, from the BMC's FRU (e.g. "ASRockRack" / "GENOAD12M3/T").
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Oem {
     manufacturer: String,
     board: String,
@@ -224,23 +227,26 @@ impl MegaRac {
         let status = resp.status();
         let qsession = crate::http::set_cookie(&resp, "QSESSIONID");
         let text = resp.text().await?;
-        let session: SessionResp = serde_json::from_str(&text).unwrap_or(SessionResp { csrf: None, privilege: None });
+        let session: SessionResp = serde_json::from_str(&text).unwrap_or_default();
         let (Some(csrf), Some(qsession)) = (session.csrf, qsession) else {
             return Err(Error::Auth(format!("MegaRAC login failed ({status}): {}", text.trim())));
         };
         tracing::info!(privilege = ?session.privilege, "MegaRAC login ok");
 
-        let mut me = Self::open(http.clone(), base.clone(), csrf.clone(), qsession, cfg).await;
-        if me.is_err() {
+        let result = Self::open(http.clone(), base.clone(), csrf.clone(), qsession, cfg).await;
+        if result.is_err() {
             let _ = logout(&http, &base, &csrf).await;
         }
-        if let Ok(m) = me.as_mut() {
-            m.username = cfg.username.clone();
-        }
-        me
+        result
     }
 
-    async fn open(http: reqwest::Client, base: String, csrf: String, qsession: String, cfg: &BmcConfig) -> Result<Self> {
+    async fn open(
+        http: reqwest::Client,
+        base: String,
+        csrf: String,
+        qsession: String,
+        cfg: &BmcConfig,
+    ) -> Result<Self> {
         let get = |path: &str| http.get(format!("{base}{path}")).header("X-CSRFTOKEN", &csrf).send();
 
         let features = match get("/api/configuration/project").await {
@@ -252,13 +258,10 @@ impl MegaRac {
         // Best effort: a KVM session left open elsewhere (another viewer, or one
         // of ours that lost its network before it could log out) blocks or
         // queues ours, so say who holds it.
-        if let Some(holders) = kvm_sessions(&http, &base, &csrf).await {
-            if !holders.is_empty() {
-                tracing::info!(sessions = %holders.join(", "), "BMC already has KVM sessions open");
-            }
+        if let Some(holders) = kvm_sessions(&http, &base, &csrf).await.filter(|h| !h.is_empty()) {
+            tracing::info!(sessions = %holders.join(", "), "BMC already has KVM sessions open");
         }
 
-        // Best effort: only used to name the OEM.
         let oem = match get("/api/fru").await {
             Ok(r) => r.json::<serde_json::Value>().await.ok().as_ref().and_then(parse_fru),
             Err(_) => None,
@@ -299,7 +302,6 @@ impl MegaRac {
             http,
             base,
             csrf,
-            username: String::new(),
             viewer,
             oem,
             conn: BufConn::new(conn),
@@ -325,15 +327,13 @@ impl MegaRac {
     async fn handshake(&mut self, reconnect: bool, username: &str) -> Result<()> {
         loop {
             let p = self.next_packet(Duration::from_secs(20)).await?;
-            match p.kind {
-                cmd::CONNECTION_ALLOWED => break,
-                _ => {
-                    if let Some(e) = handshake_refusal(&p) {
-                        return Err(e);
-                    }
-                    self.pending.push_back(p);
-                }
+            if p.kind == cmd::CONNECTION_ALLOWED {
+                break;
             }
+            if let Some(e) = handshake_refusal(&p) {
+                return Err(e);
+            }
+            self.pending.push_back(p);
         }
 
         let v = &self.viewer;
@@ -356,7 +356,9 @@ impl MegaRac {
             let p = match self.next_packet(Duration::from_secs(20)).await {
                 // Depending on firmware the BMC either stays silent or hangs up
                 // once the active session refuses us.
-                Err(Error::Timeout(_) | Error::Closed(_) | Error::WebSocket(_) | Error::Io(_)) if waiting_for_master => {
+                Err(Error::Timeout(_) | Error::Closed(_) | Error::WebSocket(_) | Error::Io(_))
+                    if waiting_for_master =>
+                {
                     return Err(Error::SessionRejected(
                         "another KVM session holds this console and did not grant access; \
                          share one libconsole session between viewers instead of opening a second"
@@ -407,12 +409,20 @@ async fn kvm_sessions(http: &reqwest::Client, base: &str, csrf: &str) -> Option<
     let get = |path: String| http.get(format!("{base}{path}")).header("X-CSRFTOKEN", csrf).send();
     let services: serde_json::Value = get("/api/settings/services".into()).await.ok()?.json().await.ok()?;
     let id = services.as_array()?.iter().find(|s| s["service_name"] == "kvm")?["id"].as_i64()?;
-    let sessions: serde_json::Value = get(format!("/api/settings/service-sessions?service_id={id}")).await.ok()?.json().await.ok()?;
+    let sessions: serde_json::Value =
+        get(format!("/api/settings/service-sessions?service_id={id}")).await.ok()?.json().await.ok()?;
     Some(
         sessions
             .as_array()?
             .iter()
-            .map(|s| format!("{}@{} (#{})", s["user_name"].as_str().unwrap_or("?"), s["client_ip"].as_str().unwrap_or("?"), s["id"]))
+            .map(|s| {
+                format!(
+                    "{}@{} (#{})",
+                    s["user_name"].as_str().unwrap_or("?"),
+                    s["client_ip"].as_str().unwrap_or("?"),
+                    s["id"]
+                )
+            })
             .collect(),
     )
 }
@@ -445,6 +455,14 @@ struct Runner {
     last_buttons: u8,
     out: Vec<u8>,
     warned_encrypted: bool,
+}
+
+impl Runner {
+    fn send_keyboard(&mut self) {
+        let report = self.keyboard.report();
+        self.out.extend(hid_packet(0x30, 0x10, 0, self.kbd_seq, report.len() as u8, &report));
+        self.kbd_seq = self.kbd_seq.wrapping_add(1);
+    }
 }
 
 #[async_trait::async_trait]
@@ -539,11 +557,10 @@ impl MegaRac {
                 r.out.extend(packet(cmd::GET_WEB_TOKEN, 0, &cstr(&self.viewer.session, 35)));
             }
             cmd::ACTIVE_CLIENTS => {
-                let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
                 let clients: Vec<String> = p
                     .body
                     .chunks_exact(134)
-                    .map(|c| format!("#{} {}@{}", c[129], text(&c[..64]), text(&c[64..129])))
+                    .map(|c| format!("#{} {}@{}", c[129], from_cstr(&c[..64]), from_cstr(&c[64..129])))
                     .collect();
                 tracing::info!(count = clients.len(), clients = %clients.join(", "), "active KVM clients on BMC");
                 r.out.extend(header(cmd::GET_FULL_SCREEN, 0, 1));
@@ -566,7 +583,12 @@ impl MegaRac {
             cmd::POWER_STATUS => tracing::debug!(status = p.status, "host power status"),
             cmd::GET_KBD_LED_STATUS => {
                 if let Some(&leds) = p.body.first() {
-                    tracing::debug!(num = leds & 1 != 0, caps = leds & 2 != 0, scroll = leds & 4 != 0, "host keyboard LEDs");
+                    tracing::debug!(
+                        num = leds & 1 != 0,
+                        caps = leds & 2 != 0,
+                        scroll = leds & 4 != 0,
+                        "host keyboard LEDs"
+                    );
                 }
             }
             _ => tracing::trace!(kind = p.kind, len = p.body.len(), status = p.status, "unhandled IVTP packet"),
@@ -579,7 +601,7 @@ impl MegaRac {
     /// the BMC then quietly drops our keyboard and mouse input.
     fn on_sharing(&mut self, p: &Packet, r: &mut Runner) {
         let state = p.status & 0xff;
-        let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').trim().to_string();
+        let text = |b: &[u8]| from_cstr(b).trim().to_string();
         let who = text(&p.body[..p.body.len().min(64)]);
         let ip = if p.body.len() > 64 { text(&p.body[64..p.body.len().min(129)]) } else { String::new() };
         match state {
@@ -601,32 +623,31 @@ impl MegaRac {
         if body.len() < 2 {
             return;
         }
-        let data = if r.frame.is_none() {
-            let Some(h) = parse_video_header(&body[2..]) else {
-                tracing::debug!("dropping video fragment while waiting for a frame header");
-                return;
-            };
-            if h.encrypted && !r.warned_encrypted {
-                tracing::warn!("MegaRAC video is RC4-encrypted; disable KVM encryption on the BMC");
-                r.warned_encrypted = true;
+        let (h, data) = match r.frame {
+            Some(h) => (h, &body[2..]),
+            None => {
+                let Some(h) = parse_video_header(&body[2..]) else {
+                    tracing::debug!("dropping video fragment while waiting for a frame header");
+                    return;
+                };
+                if h.encrypted && !r.warned_encrypted {
+                    tracing::warn!("MegaRAC video is RC4-encrypted; disable KVM encryption on the BMC");
+                    r.warned_encrypted = true;
+                }
+                r.frame = Some(h);
+                r.frame_buf.clear();
+                (h, &body[2 + FRAME_HDR..])
             }
-            r.frame = Some(h);
-            r.frame_buf.clear();
-            &body[2 + FRAME_HDR..]
-        } else {
-            &body[2..]
         };
         r.frame_buf.extend_from_slice(data);
-        let h = r.frame.expect("frame header set above");
         if r.frame_buf.len() < h.compress_size {
             return;
         }
+        r.frame = None;
         if r.frame_buf.len() > h.compress_size {
             tracing::warn!(got = r.frame_buf.len(), want = h.compress_size, "video frame overrun, resyncing");
-            r.frame = None;
             return;
         }
-        r.frame = None;
         if h.encrypted {
             return;
         }
@@ -635,7 +656,7 @@ impl MegaRac {
             Err(e) => {
                 tracing::debug!("decode error: {e}");
                 // Still show whatever decoded before the corruption.
-                vec![crate::framebuffer::Rect::new(0, 0, h.params.width, h.params.height)]
+                vec![Rect::new(0, 0, h.params.width, h.params.height)]
             }
         };
         ctx.display.blit(r.decoder.width(), r.decoder.height(), r.decoder.pixels(), r.decoder.stride(), &rects);
@@ -645,7 +666,7 @@ impl MegaRac {
         match ev {
             InputEvent::Key { keysym, down } => {
                 if r.keyboard.apply(keysym, down) {
-                    self.send_keyboard(r);
+                    r.send_keyboard();
                 }
             }
             InputEvent::Pointer { x, y, buttons: mask } => {
@@ -654,7 +675,7 @@ impl MegaRac {
             }
             InputEvent::ReleaseAll => {
                 if r.keyboard.release_all() {
-                    self.send_keyboard(r);
+                    r.send_keyboard();
                 }
                 if r.last_buttons != 0 {
                     let (x, y) = r.last_pointer.unwrap_or((0, 0));
@@ -663,12 +684,6 @@ impl MegaRac {
                 }
             }
         }
-    }
-
-    fn send_keyboard(&self, r: &mut Runner) {
-        let report = r.keyboard.report();
-        r.out.extend(hid_packet(0x30, 0x10, 0, r.kbd_seq, report.len() as u8, &report));
-        r.kbd_seq = r.kbd_seq.wrapping_add(1);
     }
 
     fn send_pointer(&self, r: &mut Runner, x: u16, y: u16, mask: u8, width: u16, height: u16) {
@@ -754,7 +769,8 @@ mod tests {
                                           "product": { "manufacturer": "ASRockRack", "product_name": "2U2G-GENOA/T" } }]);
         let o = parse_fru(&asrock).unwrap();
         assert_eq!((o.vendor(), o.board.as_str()), (Vendor::AsRockRack, "GENOAD12M3/T"));
-        let gigabyte = serde_json::json!([{ "board": { "manufacturer": "Giga Computing", "product_name": "MZ33-DC1-000" } }]);
+        let gigabyte =
+            serde_json::json!([{ "board": { "manufacturer": "Giga Computing", "product_name": "MZ33-DC1-000" } }]);
         assert_eq!(parse_fru(&gigabyte).unwrap().vendor(), Vendor::MegaRac);
         assert!(parse_fru(&serde_json::json!([{ "board": { "manufacturer": "" } }])).is_none());
     }
@@ -762,8 +778,9 @@ mod tests {
     #[test]
     fn parses_frame_header() {
         let hex = "010056000004000300000000000004000300000000000000000000000000000000000000000000000000031004000007170030000000000000000800000000010400000000201201000000000000000000000a0f000000a0";
-        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-        let mut e = bytes.clone();
+        let bytes: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let mut e = bytes;
         e.resize(FRAME_HDR, 0);
         let h = parse_video_header(&e).unwrap();
         assert_eq!((h.params.width, h.params.height), (1024, 768));

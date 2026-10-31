@@ -33,6 +33,7 @@ pub mod vendors;
 pub mod vnc;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
@@ -84,7 +85,7 @@ impl BmcConfig {
     }
 }
 
-const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionState {
@@ -123,19 +124,23 @@ impl Console {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (state_tx, state_rx) = watch::channel(SessionState::Running);
-        let ctx = vendors::SessionContext { display: display.clone(), input: input_rx, commands: cmd_rx, shutdown: shutdown_rx };
-        let d = display.clone();
+        let ctx = vendors::SessionContext {
+            display: display.clone(),
+            input: input_rx,
+            commands: cmd_rx,
+            shutdown: shutdown_rx,
+        };
+        let session_display = display.clone();
         let mut first_frame = display.subscribe();
         tokio::spawn(async move {
-            let result = backend.run(ctx).await;
-            let reason = match result {
+            let reason = match backend.run(ctx).await {
                 Ok(()) => None,
                 Err(e) => {
                     tracing::warn!("KVM session ended: {e}");
                     Some(e.to_string())
                 }
             };
-            d.close();
+            session_display.close();
             let _ = state_tx.send(SessionState::Ended(reason));
         });
         // Handshake geometry is unreliable on some firmware (ATEN reports
@@ -191,7 +196,7 @@ impl Console {
     /// open web/KVM session until its idle timeout (often 30 minutes).
     pub async fn close(self) -> Option<String> {
         self.shutdown();
-        tokio::time::timeout(std::time::Duration::from_secs(10), self.closed()).await.unwrap_or(None)
+        tokio::time::timeout(Duration::from_secs(10), self.closed()).await.unwrap_or(None)
     }
 
     /// Bundle what a VNC server needs to serve this console.
@@ -208,6 +213,6 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
+        self.shutdown();
     }
 }

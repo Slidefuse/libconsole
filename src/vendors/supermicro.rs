@@ -46,14 +46,14 @@ pub enum SupermicroTransport {
     Tls(ClientIdentity),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct KvmCredentials {
     user: String,
     password: String,
     port: u16,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 struct ServerInit {
     width: u16,
     height: u16,
@@ -141,12 +141,12 @@ impl Supermicro {
             rfb_handshake(BufConn::new(Conn::Raw(Box::new(tcp))), &creds).await
         };
 
-        match cfg.supermicro_transport.clone() {
+        match &cfg.supermicro_transport {
             SupermicroTransport::WebSocket => attempt_ws(html5_credentials(web).await?).await,
             SupermicroTransport::Tcp => attempt_tcp(jnlp_credentials(web, cfg.kvm_port).await?).await,
             SupermicroTransport::Tls(id) => {
                 let creds = jnlp_credentials(web, cfg.kvm_port).await?;
-                let tls = transport::tls_connect(&cfg.host, creds.port, Some(&id)).await?;
+                let tls = transport::tls_connect(&cfg.host, creds.port, Some(id)).await?;
                 rfb_handshake(BufConn::new(Conn::Raw(tls)), &creds).await
             }
             SupermicroTransport::Auto => {
@@ -223,34 +223,33 @@ async fn rfb_handshake(mut c: BufConn, creds: &KvmCredentials) -> Result<(BufCon
     let scheme = if modern {
         let n = c.read_exact(1).await?[0] as usize;
         if n == 0 {
-            let len = u32::from_be_bytes(c.read_exact(4).await?.try_into().unwrap()) as usize;
+            let len = be_u32(&c.read_exact(4).await?) as usize;
             let reason = String::from_utf8_lossy(&c.read_exact(len).await?).to_string();
             return Err(Error::SessionRejected(reason));
         }
         let types = c.read_exact(n).await?;
-        let pick = types.iter().copied().filter(|&t| t == 16 || t == 15).max().or(types.first().copied());
-        let pick = pick.unwrap_or(16);
+        let pick = types.iter().copied().filter(|&t| t == 16 || t == 15).max().or(types.first().copied()).unwrap_or(16);
         c.send(&[pick]).await?;
         pick
     } else {
-        u32::from_be_bytes(c.read_exact(4).await?.try_into().unwrap()) as u8
+        be_u32(&c.read_exact(4).await?) as u8
     };
     if scheme != 16 && scheme != 15 {
         return Err(Error::Unsupported(format!("iKVM security type {scheme}")));
     }
 
     let _challenge = c.read_exact_timeout(24, HANDSHAKE_TIMEOUT, "iKVM auth challenge").await?;
-    let mut auth = vec![0u8; 48];
-    auth[..creds.user.len().min(24)].copy_from_slice(&creds.user.as_bytes()[..creds.user.len().min(24)]);
-    auth[24..24 + creds.password.len().min(24)].copy_from_slice(&creds.password.as_bytes()[..creds.password.len().min(24)]);
+    let mut auth = [0u8; 48];
+    put_truncated(&mut auth[..24], &creds.user);
+    put_truncated(&mut auth[24..], &creds.password);
     c.send(&auth).await?;
 
-    let result = u32::from_be_bytes(c.read_exact_timeout(4, HANDSHAKE_TIMEOUT, "iKVM auth result").await?.try_into().unwrap());
+    let result = be_u32(&c.read_exact_timeout(4, HANDSHAKE_TIMEOUT, "iKVM auth result").await?);
     if result != 0 {
         let mut reason = format!("iKVM authentication failed ({result})");
         if modern && minor >= 8 {
             if let Ok(len) = c.read_exact_timeout(4, Duration::from_secs(1), "reason").await {
-                let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+                let len = be_u32(&len) as usize;
                 if let Ok(r) = c.read_exact_timeout(len.min(4096), Duration::from_secs(1), "reason").await {
                     reason = String::from_utf8_lossy(&r).to_string();
                 }
@@ -263,14 +262,14 @@ async fn rfb_handshake(mut c: BufConn, creds: &KvmCredentials) -> Result<(BufCon
     let si = c.read_exact_timeout(24, HANDSHAKE_TIMEOUT, "iKVM ServerInit").await?;
     let width = u16::from_be_bytes([si[0], si[1]]);
     let height = u16::from_be_bytes([si[2], si[3]]);
-    let name_len = u32::from_be_bytes([si[20], si[21], si[22], si[23]]) as usize;
+    let name_len = be_u32(&si[20..]) as usize;
     let name = String::from_utf8_lossy(&c.read_exact(name_len.min(4096)).await?).to_string();
     let ext = c.read_exact(12).await?;
     let init = ServerInit {
         width,
         height,
         name,
-        session_id: u32::from_be_bytes([ext[4], ext[5], ext[6], ext[7]]),
+        session_id: be_u32(&ext[4..]),
         video_enabled: ext[8] != 0,
         input_enabled: ext[9] != 0,
     };
@@ -286,11 +285,24 @@ async fn rfb_handshake(mut c: BufConn, creds: &KvmCredentials) -> Result<(BufCon
     Ok((c, init))
 }
 
+fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Copy as much of `s` as fits into the zero-filled `field`.
+fn put_truncated(field: &mut [u8], s: &str) {
+    let n = s.len().min(field.len());
+    field[..n].copy_from_slice(&s.as_bytes()[..n]);
+}
+
 enum Msg {
     Update(Vec<RectMsg>),
     Cursor,
     /// User list / session event (ATEN type 57).
-    Session { code: u16, text: String },
+    Session {
+        code: u16,
+        text: String,
+    },
     Other(u8),
 }
 
@@ -316,8 +328,7 @@ fn try_message(c: &mut BufConn) -> Result<Option<Msg>> {
                 if !need(off + 20) {
                     return Ok(None);
                 }
-                let len = u32::from_be_bytes([buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]]) as usize;
-                off += 20 + len;
+                off += 20 + be_u32(&buf[off + 16..]) as usize;
             }
             if !need(off) {
                 return Ok(None);
@@ -327,7 +338,7 @@ fn try_message(c: &mut BufConn) -> Result<Option<Msg>> {
             for _ in 0..nrects {
                 let h = c.buf.split_to(20);
                 let be16 = |o: usize| u16::from_be_bytes([h[o], h[o + 1]]);
-                let len = u32::from_be_bytes([h[16], h[17], h[18], h[19]]) as usize;
+                let len = be_u32(&h[16..]) as usize;
                 rects.push(RectMsg {
                     rect: Rect::new(be16(0), be16(2), be16(4), be16(6)),
                     encoding: i32::from_be_bytes([h[8], h[9], h[10], h[11]]),
@@ -340,7 +351,7 @@ fn try_message(c: &mut BufConn) -> Result<Option<Msg>> {
             if !need(21) {
                 return Ok(None);
             }
-            let be32 = |o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) as usize;
+            let be32 = |o: usize| be_u32(&buf[o..]) as usize;
             let (w, h, valid) = (be32(9), be32(13), be32(17));
             let total = if valid == 1 { 21 + 4 + w * h * 2 } else { 21 };
             if !need(total) {
@@ -421,7 +432,11 @@ impl KvmBackend for Supermicro {
     }
 
     fn desktop_name(&self) -> String {
-        if self.init.name.is_empty() { "Supermicro iKVM".into() } else { self.init.name.clone() }
+        if self.init.name.is_empty() {
+            "Supermicro iKVM".into()
+        } else {
+            self.init.name.clone()
+        }
     }
 
     async fn run(mut self: Box<Self>, mut ctx: SessionContext) -> Result<()> {

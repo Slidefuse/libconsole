@@ -82,7 +82,12 @@ impl PixelFormat {
 
     /// Tight sends 24-bit colour as 3-byte "TPIXEL"s in this case.
     pub fn is_tight_rgb(&self) -> bool {
-        self.true_color && self.bpp == 32 && self.depth == 24 && self.red_max == 255 && self.green_max == 255 && self.blue_max == 255
+        self.true_color
+            && self.bpp == 32
+            && self.depth == 24
+            && self.red_max == 255
+            && self.green_max == 255
+            && self.blue_max == 255
     }
 
     fn convert(&self, px: u32, out: &mut Vec<u8>) {
@@ -148,8 +153,8 @@ impl Encoder {
     /// Apply a client's SetEncodings list.
     pub fn set_encodings(&mut self, encodings: &[i32]) -> EncodingCaps {
         let mut caps = EncodingCaps::default();
-        self.preferred = RAW;
         let mut chose = false;
+        self.preferred = RAW;
         self.jpeg_quality = None;
         for &e in encodings {
             match e {
@@ -271,7 +276,8 @@ mod tests {
         enc.set_encodings(&[ZLIB]);
         let mut inflate = Decompress::new(true);
         for seed in 0..3u32 {
-            let pixels: Vec<u32> = (0..64 * 64u32).map(|i| i.wrapping_mul(2654435761).wrapping_add(seed) & 0xffffff).collect();
+            let pixels: Vec<u32> =
+                (0..64 * 64u32).map(|i| i.wrapping_mul(2654435761).wrapping_add(seed) & 0xffffff).collect();
             let mut out = Vec::new();
             enc.encode(Rect::new(0, 0, 64, 64), &pixels, &mut out);
             let len = u32::from_be_bytes(out[12..16].try_into().unwrap()) as usize;

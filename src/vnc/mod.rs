@@ -69,8 +69,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
-
-    // --- handshake ---
     wr.write_all(b"RFB 003.008\n").await?;
     let mut ver = [0u8; 12];
     rd.read_exact(&mut ver).await?;
@@ -117,7 +115,6 @@ where
     init.extend_from_slice(name.as_bytes());
     wr.write_all(&init).await?;
 
-    // --- client message reader ---
     let (tx, mut rx) = mpsc::channel::<ClientMsg>(256);
     let reader = tokio::spawn(async move {
         let r = read_client(&mut rd, &tx).await;

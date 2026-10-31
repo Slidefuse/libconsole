@@ -189,7 +189,8 @@ impl BitReader {
             return 0;
         }
         let b = &self.bytes[byte..byte + 5];
-        let v = ((b[0] as u64) << 32) | ((b[1] as u64) << 24) | ((b[2] as u64) << 16) | ((b[3] as u64) << 8) | b[4] as u64;
+        let v =
+            ((b[0] as u64) << 32) | ((b[1] as u64) << 24) | ((b[2] as u64) << 16) | ((b[3] as u64) << 8) | b[4] as u64;
         (v >> (8 - (self.pos & 7))) as u32
     }
 
@@ -266,11 +267,11 @@ impl AstDecoder {
     }
 
     pub fn width(&self) -> u16 {
-        self.params.map(|p| p.width).unwrap_or(0)
+        self.params.map_or(0, |p| p.width)
     }
 
     pub fn height(&self) -> u16 {
-        self.params.map(|p| p.height).unwrap_or(0)
+        self.params.map_or(0, |p| p.height)
     }
 
     /// Decoded pixels (`0x00RRGGBB`), `stride()` pixels per row.
@@ -283,7 +284,11 @@ impl AstDecoder {
     }
 
     fn mcu(&self) -> usize {
-        if self.params.is_some_and(|p| p.mode420) { 16 } else { 8 }
+        if self.params.is_some_and(|p| p.mode420) {
+            16
+        } else {
+            8
+        }
     }
 
     fn configure(&mut self, p: FrameParams) {
@@ -320,10 +325,10 @@ impl AstDecoder {
 
     fn scale_qt(&self, basic: &[u8; 64]) -> [f64; 64] {
         let mut out = [0.0; 64];
-        for row in 0..8 {
-            for col in 0..8 {
+        for (row, &row_scale) in SCALEFACTOR.iter().enumerate() {
+            for (col, &col_scale) in SCALEFACTOR.iter().enumerate() {
                 let j = row * 8 + col;
-                let q = basic[j].max(1) as f64 * SCALEFACTOR[row] * SCALEFACTOR[col];
+                let q = basic[j].max(1) as f64 * row_scale * col_scale;
                 out[j] = if self.flavor.integer_quant { q.floor() * 65536.0 } else { q * 65536.0 };
             }
         }
@@ -763,7 +768,15 @@ mod tests {
         let mut d = AstDecoder::new(Flavor::AMI);
         // Single word whose top nibble is FRAME_END.
         let data = 0x9000_0000u32.to_le_bytes();
-        let p = FrameParams { width: 640, height: 480, mode420: true, y_selector: 4, uv_selector: 4, advance_selector: 0, mapping: 0 };
+        let p = FrameParams {
+            width: 640,
+            height: 480,
+            mode420: true,
+            y_selector: 4,
+            uv_selector: 4,
+            advance_selector: 0,
+            mapping: 0,
+        };
         assert!(d.decode(p, &data).unwrap().is_empty());
     }
 
@@ -788,7 +801,15 @@ mod tests {
         for w in words {
             data.extend_from_slice(&w.to_le_bytes());
         }
-        let p = FrameParams { width: 16, height: 16, mode420: false, y_selector: 4, uv_selector: 7, advance_selector: 0, mapping: 0 };
+        let p = FrameParams {
+            width: 16,
+            height: 16,
+            mode420: false,
+            y_selector: 4,
+            uv_selector: 7,
+            advance_selector: 0,
+            mapping: 0,
+        };
         let rects = d.decode(p, &data).unwrap();
         assert_eq!(rects, vec![Rect::new(0, 0, 8, 8)]);
         assert_eq!(d.pixels()[0], 0xffffff);

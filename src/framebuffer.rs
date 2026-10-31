@@ -74,6 +74,10 @@ impl Frame {
         }
     }
 
+    fn tile_index(&self, tx: u16, ty: u16) -> usize {
+        ty as usize * self.tiles_x as usize + tx as usize
+    }
+
     fn mark(&mut self, r: Rect) {
         let Some(r) = r.clip(self.width, self.height) else { return };
         let tx0 = r.x / TILE;
@@ -82,7 +86,8 @@ impl Frame {
         let ty1 = (r.y + r.h - 1) / TILE;
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
-                self.tile_gen[ty as usize * self.tiles_x as usize + tx as usize] = self.generation;
+                let i = self.tile_index(tx, ty);
+                self.tile_gen[i] = self.generation;
             }
         }
     }
@@ -95,15 +100,12 @@ impl Frame {
         for ty in 0..self.tiles_y {
             let mut tx = 0;
             while tx < self.tiles_x {
-                if self.tile_gen[ty as usize * self.tiles_x as usize + tx as usize] <= since {
+                if self.tile_gen[self.tile_index(tx, ty)] <= since {
                     tx += 1;
                     continue;
                 }
                 let start = tx;
-                while tx < self.tiles_x
-                    && tx - start < max_tiles
-                    && self.tile_gen[ty as usize * self.tiles_x as usize + tx as usize] > since
-                {
+                while tx < self.tiles_x && tx - start < max_tiles && self.tile_gen[self.tile_index(tx, ty)] > since {
                     tx += 1;
                 }
                 let r = Rect::new(start * TILE, ty * TILE, (tx - start) * TILE, TILE);
@@ -136,11 +138,7 @@ pub struct Display {
 impl Display {
     pub fn new(width: u16, height: u16, name: impl Into<String>) -> Arc<Self> {
         let (tx, _) = watch::channel(1);
-        Arc::new(Self {
-            frame: RwLock::new(Frame::new(width, height, 1)),
-            tx,
-            name: RwLock::new(name.into()),
-        })
+        Arc::new(Self { frame: RwLock::new(Frame::new(width, height, 1)), tx, name: RwLock::new(name.into()) })
     }
 
     pub fn name(&self) -> String {

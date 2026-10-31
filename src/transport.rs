@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use bytes::{Buf, BytesMut};
 use futures_util::{SinkExt, StreamExt};
@@ -99,8 +100,8 @@ pub async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream> {
 pub async fn tls_connect(host: &str, port: u16, identity: Option<&ClientIdentity>) -> Result<BoxStream> {
     let tcp = tcp_connect(host, port).await?;
     let connector = tokio_rustls::TlsConnector::from(tls_config(identity)?);
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|_| Error::Protocol(format!("invalid server name {host}")))?;
+    let name =
+        ServerName::try_from(host.to_string()).map_err(|_| Error::Protocol(format!("invalid server name {host}")))?;
     let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
         .await
         .map_err(|_| Error::Timeout(format!("TLS handshake with {host}:{port}")))??;
@@ -144,26 +145,24 @@ impl Conn {
         let mut request = format!("{scheme}://{authority}{path}").into_client_request()?;
         let headers = request.headers_mut();
         let origin = format!("{}://{authority}", if req.tls { "https" } else { "http" });
-        headers.insert(http::header::ORIGIN, origin.parse().map_err(|_| Error::Protocol("bad origin".into()))?);
+        headers.insert(http::header::ORIGIN, header_value(&origin, "origin")?);
         if !req.protocols.is_empty() {
             headers.insert(
                 http::header::SEC_WEBSOCKET_PROTOCOL,
-                req.protocols.join(", ").parse().map_err(|_| Error::Protocol("bad protocol list".into()))?,
+                header_value(&req.protocols.join(", "), "protocol list")?,
             );
         }
         if !req.cookies.is_empty() {
             let cookie = req.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-            headers.insert(http::header::COOKIE, cookie.parse().map_err(|_| Error::Protocol("bad cookie".into()))?);
+            headers.insert(http::header::COOKIE, header_value(&cookie, "cookie")?);
         }
         for (k, v) in &req.headers {
-            let name = http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| Error::Protocol(format!("bad header {k}")))?;
-            headers.insert(name, v.parse().map_err(|_| Error::Protocol(format!("bad header value for {k}")))?);
+            let name =
+                http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| Error::Protocol(format!("bad header {k}")))?;
+            headers.insert(name, header_value(v, format_args!("header value for {k}"))?);
         }
-        let config = WebSocketConfig {
-            max_message_size: Some(64 << 20),
-            max_frame_size: Some(64 << 20),
-            ..Default::default()
-        };
+        let config =
+            WebSocketConfig { max_message_size: Some(64 << 20), max_frame_size: Some(64 << 20), ..Default::default() };
         let (ws, resp) = tokio::time::timeout(
             CONNECT_TIMEOUT,
             tokio_tungstenite::client_async_with_config(request, stream, Some(config)),
@@ -185,9 +184,7 @@ impl Conn {
                 s.flush().await?;
             }
             Conn::Ws { ws, mode: WsMode::Binary } => ws.send(Message::Binary(data.to_vec())).await?,
-            Conn::Ws { ws, mode: WsMode::Base64 } => {
-                ws.send(Message::Text(base64::engine::general_purpose::STANDARD.encode(data))).await?
-            }
+            Conn::Ws { ws, mode: WsMode::Base64 } => ws.send(Message::Text(BASE64.encode(data))).await?,
         }
         Ok(())
     }
@@ -210,19 +207,21 @@ impl Conn {
                     None => return Ok(None),
                     Some(Err(e)) => return Err(e.into()),
                     Some(Ok(Message::Binary(b))) => return Ok(Some(b)),
-                    Some(Ok(Message::Text(t))) => {
-                        if *mode == WsMode::Base64 {
-                            let b = base64::engine::general_purpose::STANDARD
-                                .decode(t.trim())
-                                .map_err(|e| Error::Protocol(format!("bad base64 frame: {e}")))?;
-                            return Ok(Some(b));
-                        }
-                        return Ok(Some(t.into_bytes()));
+                    Some(Ok(Message::Text(t))) if *mode == WsMode::Base64 => {
+                        let b =
+                            BASE64.decode(t.trim()).map_err(|e| Error::Protocol(format!("bad base64 frame: {e}")))?;
+                        return Ok(Some(b));
                     }
+                    Some(Ok(Message::Text(t))) => return Ok(Some(t.into_bytes())),
                     Some(Ok(Message::Close(frame))) => {
-                        return Err(Error::Closed(frame.map(|f| {
-                            if f.reason.is_empty() { format!("websocket close code {}", u16::from(f.code)) } else { f.reason.to_string() }
-                        })))
+                        let reason = frame.map(|f| {
+                            if f.reason.is_empty() {
+                                format!("websocket close code {}", u16::from(f.code))
+                            } else {
+                                f.reason.to_string()
+                            }
+                        });
+                        return Err(Error::Closed(reason));
                     }
                     Some(Ok(_)) => continue,
                 }
@@ -240,6 +239,10 @@ impl Conn {
             }
         }
     }
+}
+
+fn header_value(value: &str, what: impl std::fmt::Display) -> Result<http::HeaderValue> {
+    value.parse().map_err(|_| Error::Protocol(format!("bad {what}")))
 }
 
 /// A [`Conn`] plus a receive buffer, for sequential handshakes and for

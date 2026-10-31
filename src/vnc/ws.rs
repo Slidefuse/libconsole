@@ -4,7 +4,7 @@
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{serve_client, ViewerHandle};
@@ -16,18 +16,7 @@ pub async fn serve_websocket(listener: TcpListener, handle: ViewerHandle) -> Res
         let _ = sock.set_nodelay(true);
         let h = handle.clone();
         tokio::spawn(async move {
-            let callback = |req: &Request, mut resp: Response| {
-                let offered = req
-                    .headers()
-                    .get("sec-websocket-protocol")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if offered.split(',').any(|p| p.trim() == "binary") {
-                    resp.headers_mut().insert("sec-websocket-protocol", "binary".parse().unwrap());
-                }
-                Ok(resp)
-            };
-            let ws = match tokio_tungstenite::accept_hdr_async(sock, callback).await {
+            let ws = match tokio_tungstenite::accept_hdr_async(sock, select_binary_protocol).await {
                 Ok(ws) => ws,
                 Err(e) => {
                     tracing::debug!(%peer, "websocket handshake failed: {e}");
@@ -78,4 +67,14 @@ pub async fn serve_websocket(listener: TcpListener, handle: ViewerHandle) -> Res
             }
         });
     }
+}
+
+// The error type is dictated by tungstenite's handshake `Callback`.
+#[allow(clippy::result_large_err)]
+fn select_binary_protocol(req: &Request, mut resp: Response) -> std::result::Result<Response, ErrorResponse> {
+    let offered = req.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if offered.split(',').any(|p| p.trim() == "binary") {
+        resp.headers_mut().insert("sec-websocket-protocol", http::HeaderValue::from_static("binary"));
+    }
+    Ok(resp)
 }
