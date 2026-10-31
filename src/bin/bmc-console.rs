@@ -119,18 +119,34 @@ async fn main() -> anyhow::Result<()> {
     let console = Console::connect(cfg).await.context("connecting to BMC")?;
     tracing::info!(vendor = %console.vendor(), "KVM session open");
 
-    let result = match cli.cmd.unwrap_or(Cmd::Serve) {
-        Cmd::Serve => serve(&console, cli.serve).await,
+    // Run the command in its own future so every exit path, errors included,
+    // falls through to the logout below.
+    let result = tokio::select! {
+        r = run_command(&console, cli.cmd.unwrap_or(Cmd::Serve), cli.serve) => r,
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("interrupted, logging out");
+            Ok(())
+        }
+    };
+    if let Some(reason) = console.close().await {
+        tracing::debug!("session closed: {reason}");
+    }
+    result
+}
+
+async fn run_command(console: &Console, cmd: Cmd, serve_args: ServeArgs) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::Serve => serve(console, serve_args).await,
         Cmd::Snapshot { out, wait } => {
-            wait_for_frames(&console, Duration::from_secs_f64(wait)).await?;
-            write_png(&console, &out)
+            wait_for_frames(console, Duration::from_secs_f64(wait)).await?;
+            write_png(console, &out)
         }
         Cmd::Type { text, out } => {
-            wait_for_frames(&console, Duration::from_secs(2)).await?;
-            type_text(&console, &text).await?;
+            wait_for_frames(console, Duration::from_secs(2)).await?;
+            type_text(console, &text).await?;
             tokio::time::sleep(Duration::from_secs(2)).await;
             match out {
-                Some(out) => write_png(&console, &out),
+                Some(out) => write_png(console, &out),
                 None => Ok(()),
             }
         }
@@ -146,11 +162,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(2)).await;
             Ok(())
         }
-    };
-
-    console.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(5), console.closed()).await;
-    result
+    }
 }
 
 async fn serve(console: &Console, args: ServeArgs) -> anyhow::Result<()> {
@@ -171,7 +183,6 @@ async fn serve(console: &Console, args: ServeArgs) -> anyhow::Result<()> {
     }
     tokio::select! {
         reason = console.closed() => bail!("BMC session ended: {}", reason.unwrap_or_else(|| "closed".into())),
-        _ = tokio::signal::ctrl_c() => { tracing::info!("shutting down"); Ok(()) }
         Some(r) = tasks.join_next() => { r??; Ok(()) }
     }
 }

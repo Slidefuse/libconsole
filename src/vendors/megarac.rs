@@ -40,6 +40,7 @@ mod cmd {
     pub const POWER_CTRL_REQUEST: u16 = 35;
     pub const ACTIVE_CLIENTS: u16 = 39;
     pub const GET_USER_MACRO: u16 = 40;
+    pub const SET_NEXT_MASTER: u16 = 50;
     pub const DISPLAY_LOCK_SET: u16 = 51;
     pub const MEDIA_LICENSE_STATUS: u16 = 53;
     pub const KEEP_ALIVE_PKT: u16 = 57;
@@ -52,8 +53,15 @@ const HDR: usize = 8;
 const FRAME_HDR: usize = 86;
 const IUSB_HDR: usize = 32;
 const MOUSE_ABSOLUTE: u8 = 2;
-/// `CMD_KVM_SHARING` status (low byte): we are a slave waiting on the master.
+// `CMD_KVM_SHARING` status: low byte is the state, high byte the answer.
+const KVM_PRIV_REQ_MASTER: u16 = 1;
+/// We are a slave waiting on the master.
 const KVM_PRIV_WAIT_SLAVE: u16 = 2;
+const KVM_PRIV_REQ_TIMEOUT_TO_MASTER: u16 = 3;
+const KVM_PRIV_RESPONSE_TO_SLAVE: u16 = 4;
+const KVM_REQ_DENIED: u16 = 1;
+const KVM_REQ_PARTIAL: u16 = 2;
+const KVM_REQ_BLOCKED_DENIED: u16 = 8;
 
 #[derive(Debug, Deserialize)]
 struct SessionResp {
@@ -241,6 +249,15 @@ impl MegaRac {
         };
         let reconnect = features.contains("KVM_SESSION_RECONNECT");
 
+        // Best effort: a KVM session left open elsewhere (another viewer, or one
+        // of ours that lost its network before it could log out) blocks or
+        // queues ours, so say who holds it.
+        if let Some(holders) = kvm_sessions(&http, &base, &csrf).await {
+            if !holders.is_empty() {
+                tracing::info!(sessions = %holders.join(", "), "BMC already has KVM sessions open");
+            }
+        }
+
         // Best effort: only used to name the OEM.
         let oem = match get("/api/fru").await {
             Ok(r) => r.json::<serde_json::Value>().await.ok().as_ref().and_then(parse_fru),
@@ -310,14 +327,12 @@ impl MegaRac {
             let p = self.next_packet(Duration::from_secs(20)).await?;
             match p.kind {
                 cmd::CONNECTION_ALLOWED => break,
-                cmd::MAX_SESSION_CLOSE => {
-                    return Err(Error::SessionRejected(match p.status {
-                        1 => "this user already has a KVM session open".into(),
-                        _ => "maximum number of KVM sessions reached".into(),
-                    }))
+                _ => {
+                    if let Some(e) = handshake_refusal(&p) {
+                        return Err(e);
+                    }
+                    self.pending.push_back(p);
                 }
-                cmd::CONNECTION_FAILED => return Err(Error::SessionRejected("connection failed".into())),
-                _ => self.pending.push_back(p),
             }
         }
 
@@ -339,7 +354,9 @@ impl MegaRac {
         let mut waiting_for_master = false;
         loop {
             let p = match self.next_packet(Duration::from_secs(20)).await {
-                Err(Error::Timeout(_)) if waiting_for_master => {
+                // Depending on firmware the BMC either stays silent or hangs up
+                // once the active session refuses us.
+                Err(Error::Timeout(_) | Error::Closed(_) | Error::WebSocket(_) | Error::Io(_)) if waiting_for_master => {
                     return Err(Error::SessionRejected(
                         "another KVM session holds this console and did not grant access; \
                          share one libconsole session between viewers instead of opening a second"
@@ -348,10 +365,24 @@ impl MegaRac {
                 }
                 other => other?,
             };
+            tracing::trace!(kind = p.kind, status = p.status, len = p.body.len(), "handshake packet");
             if p.kind == cmd::KVM_SHARING && p.status & 0xff == KVM_PRIV_WAIT_SLAVE {
                 tracing::info!("another KVM session is active; waiting for it to grant access");
                 waiting_for_master = true;
                 continue;
+            }
+            if p.kind == cmd::KVM_SHARING
+                && p.status & 0xff == KVM_PRIV_RESPONSE_TO_SLAVE
+                && matches!(p.status >> 8, KVM_REQ_DENIED | KVM_REQ_BLOCKED_DENIED)
+            {
+                return Err(Error::SessionRejected(
+                    "the active KVM session refused access; share one libconsole session between viewers \
+                     instead of opening a second"
+                        .into(),
+                ));
+            }
+            if let Some(e) = handshake_refusal(&p) {
+                return Err(e);
             }
             if p.kind != cmd::VALIDATED_VIDEO_SESSION {
                 self.pending.push_back(p);
@@ -369,6 +400,33 @@ impl MegaRac {
             };
         }
     }
+}
+
+/// Open KVM sessions as `user@ip (#id)`, from the web UI's service-session list.
+async fn kvm_sessions(http: &reqwest::Client, base: &str, csrf: &str) -> Option<Vec<String>> {
+    let get = |path: String| http.get(format!("{base}{path}")).header("X-CSRFTOKEN", csrf).send();
+    let services: serde_json::Value = get("/api/settings/services".into()).await.ok()?.json().await.ok()?;
+    let id = services.as_array()?.iter().find(|s| s["service_name"] == "kvm")?["id"].as_i64()?;
+    let sessions: serde_json::Value = get(format!("/api/settings/service-sessions?service_id={id}")).await.ok()?.json().await.ok()?;
+    Some(
+        sessions
+            .as_array()?
+            .iter()
+            .map(|s| format!("{}@{} (#{})", s["user_name"].as_str().unwrap_or("?"), s["client_ip"].as_str().unwrap_or("?"), s["id"]))
+            .collect(),
+    )
+}
+
+/// Packets that end a KVM handshake.
+fn handshake_refusal(p: &Packet) -> Option<Error> {
+    let msg = match p.kind {
+        cmd::MAX_SESSION_CLOSE if p.status == 1 => "this user already has a KVM session open",
+        cmd::MAX_SESSION_CLOSE => "maximum number of KVM sessions reached (stale sessions expire after a few minutes)",
+        cmd::CONNECTION_FAILED => "KVM connection failed",
+        cmd::STOP_SESSION_IMMEDIATE => "the BMC stopped the KVM session",
+        _ => return None,
+    };
+    Some(Error::SessionRejected(msg.into()))
 }
 
 async fn logout(http: &reqwest::Client, base: &str, csrf: &str) -> Result<()> {
@@ -480,7 +538,16 @@ impl MegaRac {
                 r.out.extend(header(cmd::GET_USER_MACRO, 0, 0));
                 r.out.extend(packet(cmd::GET_WEB_TOKEN, 0, &cstr(&self.viewer.session, 35)));
             }
-            cmd::ACTIVE_CLIENTS => r.out.extend(header(cmd::GET_FULL_SCREEN, 0, 1)),
+            cmd::ACTIVE_CLIENTS => {
+                let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
+                let clients: Vec<String> = p
+                    .body
+                    .chunks_exact(134)
+                    .map(|c| format!("#{} {}@{}", c[129], text(&c[..64]), text(&c[64..129])))
+                    .collect();
+                tracing::info!(count = clients.len(), clients = %clients.join(", "), "active KVM clients on BMC");
+                r.out.extend(header(cmd::GET_FULL_SCREEN, 0, 1));
+            }
             cmd::STOP_SESSION_IMMEDIATE => {
                 let reason = match p.status {
                     2 => "KVM server restarted",
@@ -495,7 +562,7 @@ impl MegaRac {
                 return Err(Error::Closed(Some(reason.into())));
             }
             cmd::MAX_SESSION_CLOSE => return Err(Error::Closed(Some("maximum KVM sessions reached".into()))),
-            cmd::KVM_SHARING => tracing::info!(status = p.status, "KVM sharing request from another session (ignored)"),
+            cmd::KVM_SHARING | cmd::SET_NEXT_MASTER => self.on_sharing(&p, r),
             cmd::POWER_STATUS => tracing::debug!(status = p.status, "host power status"),
             cmd::GET_KBD_LED_STATUS => {
                 if let Some(&leds) = p.body.first() {
@@ -505,6 +572,29 @@ impl MegaRac {
             _ => tracing::trace!(kind = p.kind, len = p.body.len(), status = p.status, "unhandled IVTP packet"),
         }
         Ok(())
+    }
+
+    /// Another session asked for the console. We hold it on behalf of every
+    /// viewer we serve, so refuse; ignoring the request lets it time out, and
+    /// the BMC then quietly drops our keyboard and mouse input.
+    fn on_sharing(&mut self, p: &Packet, r: &mut Runner) {
+        let state = p.status & 0xff;
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').trim().to_string();
+        let who = text(&p.body[..p.body.len().min(64)]);
+        let ip = if p.body.len() > 64 { text(&p.body[64..p.body.len().min(129)]) } else { String::new() };
+        match state {
+            KVM_PRIV_REQ_MASTER => {
+                // A takeover request (SET_NEXT_MASTER) can't be denied outright;
+                // the H5Viewer's "cancel" answers it with view-only access.
+                let answer = if p.kind == cmd::KVM_SHARING { KVM_REQ_DENIED } else { KVM_REQ_PARTIAL };
+                tracing::info!(user = %who, %ip, "refusing KVM access request from another session");
+                r.out.extend(packet(cmd::KVM_SHARING, KVM_PRIV_REQ_MASTER | (answer << 8), &p.body));
+            }
+            KVM_PRIV_REQ_TIMEOUT_TO_MASTER => tracing::warn!(
+                "a KVM access request timed out; the BMC may have taken keyboard/mouse control from this session"
+            ),
+            _ => tracing::debug!(kind = p.kind, status = p.status, "KVM sharing state"),
+        }
     }
 
     fn on_video(&mut self, body: &[u8], r: &mut Runner, ctx: &SessionContext) {

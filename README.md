@@ -51,7 +51,10 @@ bmc-console --host … --user … --password … power cycle
 MegaRAC (ASRock Rack, Gigabyte) look identical before login, so they detect as
 `megarac`. The backend then reads `/api/fru` and reports the real OEM, and uses
 the board name in the VNC desktop name. MegaRAC allows only one active KVM
-session per BMC; a second one waits for the first to grant access and then
+session per BMC, and a second one has to ask the active session for access. A
+running `bmc-console` holds the console on behalf of all its viewers, so it
+refuses those requests. If it ignored them, the request would time out and the
+BMC would silently drop its keyboard and mouse input. A refused second session
 fails with a clear error. To share a console, connect all your viewers to one
 `bmc-console` instance. `--smc-transport ws|tcp`
 forces a Supermicro transport. `--vnc-password` turns on classic VNC auth for

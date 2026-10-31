@@ -289,6 +289,8 @@ async fn rfb_handshake(mut c: BufConn, creds: &KvmCredentials) -> Result<(BufCon
 enum Msg {
     Update(Vec<RectMsg>),
     Cursor,
+    /// User list / session event (ATEN type 57).
+    Session { code: u16, text: String },
     Other(u8),
 }
 
@@ -351,12 +353,19 @@ fn try_message(c: &mut BufConn) -> Result<Option<Msg>> {
             c.buf.advance(1);
             Ok(Some(Msg::Other(kind)))
         }
-        22 | 55 | 57 => {
-            let total = match kind {
-                22 => 2,
-                55 => 4,
-                _ => 1 + 264,
-            };
+        57 => {
+            // Session notice: u32 counter, 4 decimal digits of event code,
+            // then "<session id> <user> <ip>" NUL-padded to 256 bytes.
+            if !need(1 + 264) {
+                return Ok(None);
+            }
+            let m = c.buf.split_to(1 + 264);
+            let code = m[5..9].iter().fold(0u16, |acc, &d| acc * 10 + d as u16);
+            let text = String::from_utf8_lossy(&m[9..]).trim_end_matches('\0').to_string();
+            Ok(Some(Msg::Session { code, text }))
+        }
+        22 | 55 => {
+            let total = if kind == 22 { 2 } else { 4 };
             if !need(total) {
                 return Ok(None);
             }
@@ -450,6 +459,19 @@ impl Supermicro {
                         let rects = match msg {
                             Msg::Update(rects) => rects,
                             Msg::Cursor => continue,
+                            Msg::Session { code, text } => {
+                                let reason = match code {
+                                    0 | 1 => { tracing::info!(session = %text, "iKVM user present"); continue }
+                                    2 => { tracing::info!(session = %text, "iKVM user left"); continue }
+                                    3 => "web session logged out",
+                                    4 => "too many iKVM sessions",
+                                    8 => "BIOS update in progress",
+                                    9 => "BMC firmware update in progress",
+                                    10 => "RAID upgrade in progress",
+                                    _ => { tracing::debug!(code, session = %text, "iKVM session notice"); continue }
+                                };
+                                return Err(Error::Closed(Some(reason.into())));
+                            }
                             Msg::Other(kind) => {
                                 tracing::trace!(kind, "iKVM message");
                                 continue;

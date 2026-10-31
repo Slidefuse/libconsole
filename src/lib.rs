@@ -184,6 +184,16 @@ impl Console {
         let _ = self.shutdown.send(true);
     }
 
+    /// End the session and wait (up to 10 s) for the backend to log out.
+    ///
+    /// Prefer this over dropping the `Console`: a drop only *requests*
+    /// shutdown, and if the runtime exits right after, the BMC is left with an
+    /// open web/KVM session until its idle timeout (often 30 minutes).
+    pub async fn close(self) -> Option<String> {
+        self.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.closed()).await.unwrap_or(None)
+    }
+
     /// Bundle what a VNC server needs to serve this console.
     pub fn viewer_handle(&self, options: vnc::VncOptions) -> vnc::ViewerHandle {
         vnc::ViewerHandle {
