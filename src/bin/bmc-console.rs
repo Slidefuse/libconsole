@@ -27,7 +27,7 @@ struct Cli {
     user: String,
     #[arg(long, short, env = "BMC_PASSWORD", hide_env_values = true)]
     password: String,
-    /// supermicro | megarac (auto-detected when omitted).
+    /// supermicro | megarac | asrockrack | cisco (auto-detected when omitted).
     #[arg(long)]
     vendor: Option<String>,
     /// HTTPS port of the BMC web UI.

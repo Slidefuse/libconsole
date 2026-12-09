@@ -14,6 +14,8 @@ use crate::framebuffer::Display;
 use crate::input::{Command, InputEvent};
 use crate::BmcConfig;
 
+#[cfg(feature = "cisco")]
+pub mod cisco;
 pub mod megarac;
 pub mod supermicro;
 
@@ -26,6 +28,9 @@ pub enum Vendor {
     MegaRac,
     /// ASRock Rack: an OEM build of MegaRAC SP-X, served by the same backend.
     AsRockRack,
+    /// Cisco UCS C-series CIMC 1.x/2.x (Avocent AVSP, Java viewer). Needs the
+    /// `cisco` feature.
+    Cisco,
 }
 
 impl fmt::Display for Vendor {
@@ -34,6 +39,7 @@ impl fmt::Display for Vendor {
             Vendor::Supermicro => "supermicro",
             Vendor::MegaRac => "megarac",
             Vendor::AsRockRack => "asrockrack",
+            Vendor::Cisco => "cisco",
         })
     }
 }
@@ -45,6 +51,7 @@ impl FromStr for Vendor {
             "supermicro" | "smc" | "aten" => Ok(Vendor::Supermicro),
             "megarac" | "ami" | "spx" | "gigabyte" => Ok(Vendor::MegaRac),
             "asrock" | "asrockrack" | "asrr" => Ok(Vendor::AsRockRack),
+            "cisco" | "cimc" | "ucs" => Ok(Vendor::Cisco),
             other => Err(Error::Unsupported(format!("unknown vendor '{other}'"))),
         }
     }
@@ -79,7 +86,23 @@ pub async fn connect(vendor: Vendor, cfg: &BmcConfig) -> Result<Box<dyn KvmBacke
     match vendor {
         Vendor::Supermicro => Ok(Box::new(supermicro::Supermicro::connect(cfg).await?)),
         Vendor::MegaRac | Vendor::AsRockRack => Ok(Box::new(megarac::MegaRac::connect(cfg).await?)),
+        #[cfg(feature = "cisco")]
+        Vendor::Cisco => Ok(Box::new(cisco::Cisco::connect(cfg).await?)),
+        #[cfg(not(feature = "cisco"))]
+        Vendor::Cisco => Err(Error::Unsupported("Cisco CIMC support needs the `cisco` feature".into())),
     }
+}
+
+/// Some BMCs (old Cisco CIMC) only speak TLS that rustls can't negotiate, so
+/// a failed fingerprint request gets a second try over OpenSSL.
+#[cfg(feature = "cisco")]
+async fn detect_legacy_tls(cfg: &BmcConfig) -> Option<Vendor> {
+    cisco::is_cimc(cfg).await.then_some(Vendor::Cisco)
+}
+
+#[cfg(not(feature = "cisco"))]
+async fn detect_legacy_tls(_: &BmcConfig) -> Option<Vendor> {
+    None
 }
 
 /// Fingerprint the BMC's web interface. MegaRAC OEM builds (ASRock Rack,
@@ -89,7 +112,13 @@ pub async fn connect(vendor: Vendor, cfg: &BmcConfig) -> Result<Box<dyn KvmBacke
 pub async fn detect(cfg: &BmcConfig) -> Result<Vendor> {
     let http = crate::http::client()?;
     let base = cfg.base_url();
-    let body = http.get(format!("{base}/")).send().await?.text().await.unwrap_or_default();
+    let body = match http.get(format!("{base}/")).send().await {
+        Ok(resp) => resp.text().await.unwrap_or_default(),
+        Err(e) => return detect_legacy_tls(cfg).await.ok_or(e.into()),
+    };
+    if body.contains("Cisco Integrated Management Controller") {
+        return Ok(Vendor::Cisco);
+    }
     if body.contains("ATEN International") || body.contains("/cgi/login.cgi") {
         return Ok(Vendor::Supermicro);
     }

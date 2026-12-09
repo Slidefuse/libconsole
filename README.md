@@ -12,8 +12,8 @@ BMC session.
 
 ```
  noVNC ──ws──┐                     ┌── Supermicro: login.cgi → entry_value/JNLP → ATEN RFB 55.8 (WSS / TCP)
- TigerVNC ───┼── vnc::serve_* ── Display ── vendor backend ──┤
- your code ──┘   (Raw/Zlib/Tight+JPEG)  (shared FB)           └── MegaRAC: /api/session → h5viewercfg → IVTP over wss:/kvm
+ TigerVNC ───┼── vnc::serve_* ── Display ── vendor backend ──┼── MegaRAC: /api/session → h5viewercfg → IVTP over wss:/kvm
+ your code ──┘   (Raw/Zlib/Tight+JPEG)  (shared FB)           └── Cisco CIMC: /data/login → viewer.jnlp → APCP/AVSP on :2068
 ```
 
 ## Status
@@ -24,6 +24,7 @@ BMC session.
 | ASRock Rack (MegaRAC OEM) | ✅ | same as MegaRAC | ✅ (1920×1200 verified) | ✅ | ✅ | GENOAD12M3/T, end to end incl. noVNC |
 | Supermicro X10/X11 (HTML5 iKVM) | ✅ | ATEN RFB over `wss://host/` | ✅ shared AST decoder | ✅ | ✅ | end to end incl. noVNC |
 | Supermicro X9 / Java iKVM | ✅ (JNLP) | raw TCP 5900, or TLS with client cert | as above | as above | as above | not yet |
+| Cisco UCS C-series CIMC 1.x/2.x (Java KVM) | ✅ (JNLP) | Avocent APCP/AVSP on TCP 2068, legacy TLS via OpenSSL | ✅ VGA text mode and DVC graphics | ✅ USB usages | untested | UCS C200 M2, CIMC 1.4(3z), POST, splash and BIOS setup incl. noVNC |
 
 Supermicro and MegaRAC both use the ASPEED video engine, so one decoder
 (`codec::ast`) serves both. It's a port of the vendors' reference decoders,
@@ -47,7 +48,7 @@ bmc-console --host … --user … --password … type $'root\n' --out after.png
 bmc-console --host … --user … --password … power cycle
 ```
 
-`--vendor supermicro|megarac|asrockrack` skips auto-detection. OEM builds of
+`--vendor supermicro|megarac|asrockrack|cisco` skips auto-detection. OEM builds of
 MegaRAC (ASRock Rack, Gigabyte) look identical before login, so they detect as
 `megarac`. The backend then reads `/api/fru` and reports the real OEM, and uses
 the board name in the VNC desktop name. MegaRAC allows only one active KVM
@@ -81,10 +82,16 @@ Dropping the `Console` logs out of the BMC.
 - `vendors/megarac.rs`: REST login, h5viewercfg token, IVTP framing, video
   fragment reassembly, and IUSB-wrapped HID keyboard and mouse reports. It
   serves every MegaRAC OEM build and identifies the OEM from FRU data.
+- `vendors/cisco.rs`: CIMC form login over OpenSSL, the one-time KVM
+  credentials from `viewer.jnlp`, Avocent APCP channel setup and AVSP
+  packets, and a VGA text-mode renderer (BMC-supplied font and palette).
+  Graphics mode goes through `codec::dvc` or `codec::ast`. It logs out of the web UI as soon as the KVM login succeeds, because the KVM
+  session doesn't need it.
 - `vendors/supermicro.rs`: CGI login, HTML5 and JNLP credential extraction,
   ATEN RFB handshake (security type 16, extended ServerInit), and 18-byte
   key and pointer events.
 - `codec/ast.rs`: ASPEED AST2100-family decoder.
+- `codec/dvc.rs`: Avocent DVC decoder (15-bit, 7-bit and grey).
 - `framebuffer.rs`: the shared framebuffer, with per-tile generation stamps so
   every viewer tracks its own damage independently.
 - `vnc/`: the RFB server (Raw, Zlib, Tight fill/zlib/JPEG, DesktopSize, VNC
@@ -115,6 +122,20 @@ vendor's wire format, and logs out before it returns. Then add the variant to
   parser resynchronizes the same way the vendor viewer does.
 - Hardware cursor overlays (ATEN type 4, AMI `IVTP_HW_CURSOR`) are parsed but
   not yet forwarded as a VNC cursor pseudo-encoding.
-- Rustls only supports TLS 1.2 and up, so very old BMCs that speak only TLS 1.0
-  would need an OpenSSL transport.
+- Rustls only supports TLS 1.2 and up with ECDHE key exchange. Old Cisco CIMC
+  firmware offers only static-RSA suites on both its web UI and KVM port, so
+  the Cisco backend uses OpenSSL with legacy suites allowed. It's behind the
+  default `cisco` cargo feature; build with `--no-default-features` to drop
+  the OpenSSL dependency.
+- **Cisco CIMC:**
+  - The test host (a C200 M2) sends 15-bit DVC in graphics mode,
+    verified on the splash screen and BIOS setup. The 7-bit and grey DVC
+    variants and ASPEED frames (which follow the Java viewer: 4:4:4, luma
+    table 4, chroma table 7) are implemented but haven't been seen on
+    hardware. Avocent RLE isn't implemented and is logged as unsupported.
+  - Mouse input is implemented (absolute pixels) but untested: the test host
+    has no OS, and its BIOS setup has no mouse support.
+  - Power commands aren't available over the KVM channel; use the CIMC web
+    UI or IPMI.
+  - CIMC 3.x/4.x and their HTML5 KVM aren't supported yet.
 - No virtual media.
